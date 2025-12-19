@@ -1,0 +1,4 @@
+langextract
+pdfplumber
+streamlit
+openai
