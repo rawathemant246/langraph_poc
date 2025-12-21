@@ -1,4 +1,0 @@
-langextract
-pdfplumber
-streamlit
-openai

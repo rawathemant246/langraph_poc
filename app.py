@@ -16,7 +16,6 @@ if str(LOCAL_LANGEXTRACT) not in sys.path:
 import langextract as lx
 import pdfplumber
 import streamlit as st
-from langextract.providers import openai as lx_openai
 
 
 DEFAULT_PROMPT = textwrap.dedent(
@@ -311,38 +310,27 @@ def run_extraction(
     prompt: str,
     api_key: str,
     model_id: str,
-    provider: str,
-    model_url: str | None = None,
-    api_version: str | None = None,
-    azure_endpoint: str | None = None,
+    *,
+    max_char_buffer: int,
+    max_workers: int,
+    vertex_params: dict | None = None,
+    debug_logs: bool = False,
 ) -> list[lx.core.data.AnnotatedDocument]:
     extract_kwargs = {
         "text_or_documents": documents,
         "prompt_description": prompt,
         "examples": EXAMPLES,
-        "max_char_buffer": 1200,
+        "max_char_buffer": max_char_buffer,
+        "max_workers": max_workers,
         "prompt_validation_level": lx.prompt_validation.PromptValidationLevel.WARNING,
         "resolver_params": {"suppress_parse_errors": True},
+        "debug": debug_logs,
     }
 
-    if provider == "Azure OpenAI":
-        azure_model = build_azure_openai_model(
-            api_key=api_key,
-            endpoint=azure_endpoint or "",
-            deployment=model_id,
-            api_version=api_version,
-        )
-        extract_kwargs["model"] = azure_model
-    elif provider == "OpenAI":
-        if api_key:
-            os.environ["OPENAI_API_KEY"] = api_key
-        extract_kwargs["model_id"] = model_id
-        extract_kwargs["api_key"] = api_key or None
-    else:
-        extract_kwargs["model_id"] = model_id
-        extract_kwargs["api_key"] = api_key or None
-        if model_url:
-            extract_kwargs["model_url"] = model_url
+    extract_kwargs["model_id"] = model_id
+    extract_kwargs["api_key"] = api_key or None
+    if vertex_params and vertex_params.get("vertexai"):
+        extract_kwargs["language_model_params"] = vertex_params
 
     results = lx.extract(**extract_kwargs)
 
@@ -369,32 +357,6 @@ def sanitize_extractions(
         adoc.extractions = valid
         cleaned.append(adoc)
     return cleaned
-
-
-def build_azure_openai_model(
-    api_key: str, endpoint: str, deployment: str, api_version: str | None
-) -> lx_openai.OpenAILanguageModel:
-    """Builds an OpenAI provider configured for Azure OpenAI."""
-    try:
-        from openai import AzureOpenAI  # type: ignore
-    except Exception as exc:
-        raise RuntimeError(
-            "openai package with Azure support is required. Install with `pip install openai`."
-        ) from exc
-
-    azure_client = AzureOpenAI(
-        api_key=api_key,
-        api_version=api_version or "2025-01-01-preview",
-        azure_endpoint=endpoint,
-    )
-
-    model = lx_openai.OpenAILanguageModel(
-        model_id=deployment,
-        api_key=api_key,
-        base_url=endpoint,
-    )
-    model._client = azure_client  # Override with Azure client
-    return model
 
 
 def render_visualization(adocs: list[lx.core.data.AnnotatedDocument]) -> None:
@@ -437,65 +399,50 @@ def main() -> None:
         "Uploads PDFs, extracts text + tables with pdfplumber, and runs LangExtract."
     )
 
-    provider = st.selectbox("Model Provider", ["Gemini", "Azure OpenAI", "OpenAI"])
-
     gemini_api_key = st.text_input(
         "Gemini API Key",
         value=os.getenv("LANGEXTRACT_API_KEY", ""),
         type="password",
-        help="Stored in LANGEXTRACT_API_KEY or paste here.",
-        disabled=provider != "Gemini",
+        help="Stored in LANGEXTRACT_API_KEY or paste here. Leave empty if using Vertex service account auth.",
     )
     gemini_model_id = st.text_input(
         "Gemini Model ID",
-        value="gemini-2.0-flash",
-        disabled=provider != "Gemini",
+        value="gemini-3-flash-preview",
+    )
+    use_vertex = st.checkbox("Use Vertex AI (service account / ADC)", value=False)
+    vertex_project = st.text_input(
+        "Vertex Project ID",
+        value=os.getenv("VERTEX_PROJECT", ""),
+        disabled=not use_vertex,
+    )
+    vertex_location = st.text_input(
+        "Vertex Location",
+        value=os.getenv("VERTEX_LOCATION", "us-central1"),
+        disabled=not use_vertex,
+    )
+    max_char_buffer = st.slider(
+        "Max characters per chunk",
+        min_value=500,
+        max_value=8000,
+        value=4000,
+        step=250,
+        help="Larger chunks reduce the number of API calls (faster, less cost) but may reduce recall if too large.",
+    )
+    max_workers = st.slider(
+        "Max parallel workers",
+        min_value=1,
+        max_value=20,
+        value=8,
+        help="Higher values speed up multi-chunk processing; ensure your quota supports concurrent calls.",
+    )
+    debug_logs = st.checkbox(
+        "Enable debug logs to terminal",
+        value=False,
+        help="Passes debug=True to LangExtract to emit verbose logs to the Streamlit terminal.",
     )
 
-    openai_api_key = st.text_input(
-        "OpenAI API Key",
-        value=os.getenv("OPENAI_API_KEY", ""),
-        type="password",
-        help="Stored in OPENAI_API_KEY or paste here.",
-        disabled=provider != "OpenAI",
-    )
-    openai_model_id = st.text_input(
-        "OpenAI Model ID",
-        value="gpt-4.1-mini",
-        disabled=provider != "OpenAI",
-    )
-
-    azure_endpoint = st.text_input(
-        "Azure OpenAI Endpoint",
-        value=os.getenv("AZURE_OPENAI_ENDPOINT", "https://pharma-bot.openai.azure.com"),
-        disabled=provider != "Azure OpenAI",
-    )
-    azure_deployment = st.text_input(
-        "Azure OpenAI Deployment / Model ID",
-        value=os.getenv("AZURE_OPENAI_MODEL_NEW", ""),
-        disabled=provider != "Azure OpenAI",
-    )
-    azure_api_key = st.text_input(
-        "Azure OpenAI Key",
-        value=os.getenv("AZURE_OPENAI_KEY", ""),
-        type="password",
-        disabled=provider != "Azure OpenAI",
-    )
-    azure_api_version = st.text_input(
-        "Azure OpenAI API Version",
-        value=os.getenv("AZURE_OPENAI_API_VERSION", "2025-01-01-preview"),
-        disabled=provider != "Azure OpenAI",
-    )
-
-    if provider == "Gemini":
-        model_id = gemini_model_id
-        api_key = gemini_api_key
-    elif provider == "Azure OpenAI":
-        model_id = azure_deployment
-        api_key = azure_api_key
-    else:
-        model_id = openai_model_id
-        api_key = openai_api_key
+    model_id = gemini_model_id
+    api_key = gemini_api_key
     prompt = st.text_area("Prompt", value=DEFAULT_PROMPT, height=150)
 
     uploaded_files = st.file_uploader(
@@ -503,17 +450,12 @@ def main() -> None:
     )
 
     if st.button("Run extraction"):
-        if provider == "Gemini" and not api_key:
-            st.error("Provide a Gemini API key.")
+        if not use_vertex and not api_key:
+            st.error("Provide a Gemini API key or enable Vertex AI.")
             return
-        if provider == "Azure OpenAI":
-            if not azure_api_key or not azure_endpoint or not azure_deployment:
-                st.error("Provide Azure OpenAI endpoint, deployment/model, and key.")
-                return
-        if provider == "OpenAI":
-            if not openai_api_key:
-                st.error("Provide an OpenAI API key.")
-                return
+        if use_vertex and not vertex_project:
+            st.error("Provide a Vertex project ID when using Vertex AI.")
+            return
         if not uploaded_files:
             st.error("Upload at least one PDF.")
             return
@@ -530,10 +472,14 @@ def main() -> None:
                     prompt,
                     api_key,
                     model_id,
-                    provider,
-                    model_url=None,
-                    api_version=azure_api_version,
-                    azure_endpoint=azure_endpoint,
+                    vertex_params={
+                        "vertexai": use_vertex,
+                        "project": vertex_project or None,
+                        "location": vertex_location or None,
+                    },
+                    max_char_buffer=max_char_buffer,
+                    max_workers=max_workers,
+                    debug_logs=debug_logs,
                 )
             except Exception as exc:
                 st.error(f"Extraction failed: {exc}")
